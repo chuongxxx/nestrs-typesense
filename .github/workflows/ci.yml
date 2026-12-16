@@ -1,0 +1,19 @@
+name: Validate NestRS Typesense
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: '1.90.0'
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt
+      - run: cargo fmt --check
+      - run: cargo test --locked --all-targets
+      - run: cargo package --locked

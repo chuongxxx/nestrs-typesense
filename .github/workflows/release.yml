@@ -1,0 +1,91 @@
+name: Publish NestRS Typesense
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: First release only; use the short-lived publish-new secret
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cratesio-nestrs-typesense
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'nestrust/nestrs-typesense' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RUSTUP_TOOLCHAIN: '1.90.0'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - id: release
+        env:
+          BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap }}
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          with open("Cargo.toml", "rb") as file:
+              package = tomllib.load(file)["package"]
+          assert package["name"] == "nestrs-typesense"
+          version = package["version"]
+          bootstrap = os.environ["BOOTSTRAP"] == "true"
+          try:
+              with urlopen("https://index.crates.io/ne/st/nestrs-typesense", timeout=30) as response:
+                  versions = [json.loads(line) for line in response]
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              if not bootstrap:
+                  print("First publication requires manual bootstrap on main.")
+              mode = "bootstrap" if bootstrap else "skip"
+          else:
+              if bootstrap:
+                  raise SystemExit("Bootstrap is forbidden: crate already exists.")
+              current = next((row for row in versions if row["vers"] == version), None)
+              if current and current["yanked"]:
+                  raise SystemExit("This version is yanked; bump before publishing.")
+              mode = "skip" if current else "trusted"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"mode={mode}", file=output)
+          print(f"nestrs-typesense {version}: {mode}")
+          PY
+      - if: steps.release.outputs.mode != 'skip'
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt
+          cargo fmt --check
+          cargo test --locked --all-targets
+          cargo package --locked
+      - name: Bootstrap a new crate
+        if: steps.release.outputs.mode == 'bootstrap'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::Missing first-release CRATES_IO_BOOTSTRAP_TOKEN secret."
+            exit 1
+          fi
+          cargo publish --locked
+      - id: oidc
+        if: steps.release.outputs.mode == 'trusted'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+      - name: Publish with Trusted Publishing
+        if: steps.release.outputs.mode == 'trusted'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.oidc.outputs.token }}
+        run: cargo publish --locked
